@@ -24,6 +24,25 @@ def custo_tarefa(modelo):
     return total if total > 0 else None
 
 
+def velocidade(modelo):
+    bloco = modelo.get("performance_v3") or {}
+    v = bloco.get("mean_output_tokens_per_second")
+    if v is None:
+        return None
+    v = float(v)
+    return v if v > 0 else None
+
+
+def preco_1m(modelo):
+    bloco = modelo.get("pricing") or {}
+    def _n(chave):
+        v = bloco.get(chave)
+        if v is None:
+            return None
+        return float(v)
+    return _n("price_1m_input_tokens"), _n("price_1m_output_tokens")
+
+
 def modelos_validos(modelos):
     validos = []
     for m in modelos:
@@ -36,11 +55,15 @@ def modelos_validos(modelos):
         engenharia = (m.get("evaluations") or {}).get(
             "artificial_analysis_engineering_index"
         )
+        entra, sai = preco_1m(m)
         validos.append({
             "nome": m.get("name", "Desconhecido"),
             "inteligencia": float(inteligencia),
             "engenharia": float(engenharia) if engenharia else None,
             "custo": custo,
+            "velocidade": velocidade(m),
+            "preco_in": entra,
+            "preco_out": sai,
         })
     return validos
 
@@ -223,12 +246,90 @@ def _fmt_custo(custo):
     return f"${custo:.2f}/tarefa"
 
 
+def _fmt_usd(valor):
+    if valor is None:
+        return "—"
+    return f"${valor:.2f}"
+
+
+# ponytail: 100/s rápido, 30/s ok; AA gira em ~40–80. Ajuste se o cluster mudar.
+def _faixa_vel(tok_s):
+    if tok_s >= 100:
+        return "rápido"
+    if tok_s >= 30:
+        return "ok"
+    return "lento"
+
+
+def _fmt_vel(modelo):
+    v = modelo.get("velocidade")
+    if v is None:
+        return "—"
+    return f"{v:.0f}/s · {_faixa_vel(v)}"
+
+
+def _fmt_1m(modelo):
+    entra, sai = modelo.get("preco_in"), modelo.get("preco_out")
+    if entra is None and sai is None:
+        return "—"
+    return f"{_fmt_usd(entra)} / {_fmt_usd(sai)}"
+
+
 def _metricas(modelo):
     eng = f"{modelo['engenharia']:.1f}" if modelo.get("engenharia") else "—"
     return (
         f"intel {modelo['inteligencia']:.1f} · eng {eng} · "
-        f"{_fmt_custo(modelo['custo'])}"
+        f"{_fmt_custo(modelo['custo'])} · {_fmt_vel(modelo)} · "
+        f"{_fmt_1m(modelo)} por 1M"
     )
+
+
+def _pasta_docs():
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "docs")
+
+
+def snapshot_dicas(dados):
+    dica = dados.get("dica") or {}
+    return {
+        chave: (dica[chave]["nome"] if dica.get(chave) else None)
+        for chave, *_ in _LANES
+    }
+
+
+def ler_snapshot(pasta):
+    caminho = os.path.join(pasta, "snapshot.json")
+    try:
+        with open(caminho, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return None
+
+
+def escrever_snapshot(pasta, dados):
+    os.makedirs(pasta, exist_ok=True)
+    payload = {"data": _hoje(), **snapshot_dicas(dados)}
+    with open(os.path.join(pasta, "snapshot.json"), "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+
+
+def delta_dicas(dica, ontem):
+    if not dica or not ontem:
+        return None
+    mudou = []
+    for chave, _emoji, rotulo, _quando in _LANES:
+        novo = (dica.get(chave) or {}).get("nome")
+        velho = ontem.get(chave)
+        faixa = rotulo.replace("Tarefa ", "")
+        if novo and velho and novo != velho:
+            mudou.append(f"{novo} no lugar de {velho} ({faixa})")
+        elif novo and not velho:
+            mudou.append(f"{novo} entrou na {faixa}")
+    if mudou:
+        return "; ".join(mudou) + "."
+    if any(ontem.get(chave) for chave, *_ in _LANES):
+        return "Mesmas dicas de ontem."
+    return None
 
 
 def _linha_dica(emoji, rotulo, modelo):
@@ -285,8 +386,10 @@ def formatar_ranking(dados):
             f"<i>Quadrante verde · intel ≥ {corte_intel:.0f} · "
             f"até {_fmt_custo(corte_custo)}</i>"
         ),
-        "",
     ]
+    if dados.get("delta"):
+        linhas.append(f"<i>{_esc(dados['delta'])}</i>")
+    linhas.append("")
     for chave, emoji, rotulo, _quando in _LANES:
         linhas.append(_linha_dica(emoji, rotulo, dica[chave]))
     codigo = dica.get("codigo")
@@ -372,6 +475,7 @@ main { max-width: 860px; margin: 0 auto; padding: 2.5rem 1.25rem 4rem; }
 }
 h1 { font-size: 1.8rem; margin: 0 0 .4rem; }
 .meta { color: var(--muted); margin: 0 0 1.75rem; }
+.delta { color: var(--muted); margin: -.9rem 0 1.75rem; }
 .cards {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
@@ -415,7 +519,7 @@ h2.lista { font-size: 1.1rem; margin: 1.8rem 0 .3rem; }
   background: var(--card);
   border: 1px solid var(--line);
   border-radius: 14px;
-  overflow: hidden;
+  overflow: auto;
 }
 table {
   width: 100%;
@@ -498,7 +602,10 @@ def _card(emoji, rotulo, quando, modelo):
         "<dl>"
         f"<div><dt>Intel</dt><dd>{modelo['inteligencia']:.1f}</dd></div>"
         f"<div><dt>Eng</dt><dd>{_esc(eng)}</dd></div>"
+        f"<div><dt>Vel</dt><dd>{_esc(_fmt_vel(modelo))}</dd></div>"
         f"<div><dt>Custo</dt><dd>{_esc(_fmt_custo(modelo['custo']))}</dd></div>"
+        f"<div><dt>In</dt><dd>{_esc(_fmt_usd(modelo.get('preco_in')))}</dd></div>"
+        f"<div><dt>Out</dt><dd>{_esc(_fmt_usd(modelo.get('preco_out')))}</dd></div>"
         "</dl></article>"
     )
 
@@ -509,6 +616,7 @@ def _tabela(itens, vazio):
     linhas = [
         '<div class="tabela"><table><thead><tr>'
         "<th>#</th><th>Modelo</th><th>Intel</th><th>Eng</th><th>Custo</th>"
+        "<th>Vel</th><th>In / Out</th>"
         "</tr></thead><tbody>"
     ]
     for i, m in enumerate(itens, 1):
@@ -521,6 +629,8 @@ def _tabela(itens, vazio):
             f"<td>{m['inteligencia']:.1f}</td>"
             f"<td>{_esc(eng)}</td>"
             f"<td>{_esc(_fmt_custo(m['custo']))}</td>"
+            f"<td>{_esc(_fmt_vel(m))}</td>"
+            f"<td>{_esc(_fmt_1m(m))}</td>"
             "</tr>"
         )
     linhas.append("</tbody></table></div>")
@@ -556,9 +666,13 @@ def _como_funciona(dados):
         "<li><b>Intel</b> — Intelligence Index, capacidade geral.</li>"
         "<li><b>Eng</b> — Engineering Index, o recorte de código.</li>"
         "<li><b>Custo</b> — USD pra rodar a prova de inteligência "
-        "(cost per task), não o preço por milhão de tokens.</li>"
+        "(cost per task).</li>"
+        "<li><b>Vel</b> — tokens por segundo (média do AA). "
+        "Rápido ≥ 100, ok ≥ 30, lento abaixo.</li>"
+        "<li><b>In / Out</b> — USD por 1M tokens, pra ligar no Cursor/API.</li>"
         "</ul>"
-        "<p>Este site só baixa isso de manhã, recorta e escolhe as faixas.</p>"
+        "<p>Este site só baixa isso de manhã, recorta e escolhe as faixas. "
+        "A linha de mudança compara as três dicas com o recorte de ontem.</p>"
         "<h3>O quadrante verde</h3>"
         "<p>É a mesma ideia do gráfico do AA: inteligente o bastante "
         "e barato o bastante. A metade de cima do eixo de inteligência "
@@ -632,6 +746,9 @@ def formatar_html(dados):
                 "Nenhum furo caro hoje.",
             )
         )
+    delta_html = (
+        f'<p class="delta">{_esc(dados["delta"])}</p>\n' if dados.get("delta") else ""
+    )
     return (
         "<!DOCTYPE html>\n"
         '<html lang="pt-BR">\n<head>\n'
@@ -647,6 +764,7 @@ def formatar_html(dados):
         "</div>\n"
         "<h1>O que usar hoje</h1>\n"
         f'<p class="meta">{meta}</p>\n'
+        f"{delta_html}"
         f"{corpo}\n"
         f"{_como_funciona(dados)}\n"
         "<footer>Fonte: "
@@ -659,13 +777,14 @@ def formatar_html(dados):
 
 
 def exportar_pagina(dados, pasta=None):
-    pasta = pasta or os.path.join(os.path.dirname(os.path.abspath(__file__)), "docs")
+    pasta = pasta or _pasta_docs()
     os.makedirs(pasta, exist_ok=True)
     with open(os.path.join(pasta, ".nojekyll"), "w", encoding="utf-8"):
         pass
     caminho = os.path.join(pasta, "index.html")
     with open(caminho, "w", encoding="utf-8") as f:
         f.write(formatar_html(dados))
+    escrever_snapshot(pasta, dados)
     return caminho
 
 
@@ -694,8 +813,8 @@ def enviar_telegram(texto):
         raise RuntimeError(f"Telegram recusou: {_redact(payload)}") from None
 
 
-def _modelo(nome, intel, custo, eng=None):
-    return {
+def _modelo(nome, intel, custo, eng=None, vel=None, pin=None, pout=None):
+    m = {
         "name": nome,
         "evaluations": {
             "artificial_analysis_intelligence_index": intel,
@@ -705,6 +824,14 @@ def _modelo(nome, intel, custo, eng=None):
             "cost_per_task": {"total_cost": custo},
         },
     }
+    if vel is not None:
+        m["performance_v3"] = {"mean_output_tokens_per_second": vel}
+    if pin is not None or pout is not None:
+        m["pricing"] = {
+            "price_1m_input_tokens": pin,
+            "price_1m_output_tokens": pout,
+        }
+    return m
 
 
 def _self_check():
@@ -713,13 +840,13 @@ def _self_check():
         "artificial_analysis_intelligence_index_cost": {"cost_per_task": {"total_cost": 0}},
     }) is None
     dados = ranquear([
-        _modelo("Fable", 64, 30, 90),
-        _modelo("Astra", 62, 4, 85),
-        _modelo("Sol", 57, 1, 80),
-        _modelo("Terra", 51, 0.96, 70),
-        _modelo("Hydrogen", 54, 3.2, 75),
-        _modelo("Haiku", 38, 0.45, 50),
-        _modelo("Ember", 36, 0.15, 40),
+        _modelo("Fable", 64, 30, 90, vel=15, pin=5, pout=25),
+        _modelo("Astra", 62, 4, 85, vel=40, pin=2, pout=8),
+        _modelo("Sol", 57, 1, 80, vel=80, pin=1.4, pout=4.4),
+        _modelo("Terra", 51, 0.96, 70, vel=120, pin=0.8, pout=3.2),
+        _modelo("Hydrogen", 54, 3.2, 75, vel=55, pin=3, pout=9),
+        _modelo("Haiku", 38, 0.45, 50, vel=200, pin=0.25, pout=1.25),
+        _modelo("Ember", 36, 0.15, 40, vel=25, pin=0.1, pout=0.4),
         _modelo("Luna", 28, 0.15, 20),
         _modelo("Nemotron", 13, 0.5, 10),
         _modelo("BaratoBurro", 5, 0.05, None),
@@ -738,6 +865,16 @@ def _self_check():
     assert dados["dica"]["codigo"]["nome"] == "Sol"
     assert abs(dados["corte_intel"] - 35) < 1e-9
     assert abs(dados["corte_custo"] - math.sqrt(0.15 * 30)) < 1e-9
+    assert dados["dica"]["pesado"]["velocidade"] == 80
+    assert dados["dica"]["pesado"]["preco_in"] == 1.4
+    assert dados["dica"]["de_boa"]["preco_out"] == 0.4
+    assert delta_dicas(dados["dica"], None) is None
+    assert delta_dicas(dados["dica"], snapshot_dicas(dados)) == "Mesmas dicas de ontem."
+    troca = delta_dicas(dados["dica"], {
+        "pesado": "Outro", "medio": "Terra", "de_boa": "Ember",
+    })
+    assert troca == "Sol no lugar de Outro (complexa)."
+    dados["delta"] = troca
     texto = formatar_ranking(dados)
     assert "🟢" in texto
     assert "💪" in texto
@@ -749,6 +886,9 @@ def _self_check():
     assert "Tarefa simples" in texto
     assert "Melhor em engenharia" not in texto
     assert "$1.00/tarefa" in texto
+    assert "80/s · ok" in texto
+    assert "$1.40 / $4.40 por 1M" in texto
+    assert "Sol no lugar de Outro (complexa)." in texto
     assert "📈 fronteira" in texto
     assert "Caros, mas vale" in texto
     assert "Caros, nem pensar" in texto
@@ -771,7 +911,17 @@ def _self_check():
     assert "BaratoBurro" not in html
     assert "fronteira" in html
     assert "$1.00/tarefa" in html
+    assert "80/s · ok" in html
+    assert "120/s · rápido" in html
+    assert "25/s · lento" in html
+    assert "$1.40" in html
+    assert "$4.40" in html
+    assert "In / Out" in html
+    assert 'class="delta"' in html
+    assert "Sol no lugar de Outro" in html
+    assert "tokens por segundo" in html
     assert "nenhum modelo no quadrante verde" in formatar_html({"dica": None})
+    assert 'class="delta"' not in formatar_html({**dados, "delta": None})
     assert "Como isso é determinado" in html
     assert "feito com amor por Ana Laura e Cursor" in html
     assert 'id="tema"' in html
@@ -790,6 +940,15 @@ def _self_check():
     ])
     assert outro["dica"]["codigo"]["nome"] == "Codex"
     assert "Melhor em engenharia" in formatar_ranking(outro)
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        escrever_snapshot(tmp, dados)
+        got = ler_snapshot(tmp)
+        assert got["pesado"] == "Sol"
+        assert got["medio"] == "Terra"
+        assert got["de_boa"] == "Ember"
+        assert delta_dicas(dados["dica"], got) == "Mesmas dicas de ontem."
+        assert ler_snapshot(os.path.join(tmp, "nao-existe")) is None
     old_token = os.environ.pop("TELEGRAM_BOT_TOKEN", None)
     old_chat = os.environ.pop("TELEGRAM_CHAT_ID", None)
     try:
@@ -821,7 +980,9 @@ if __name__ == "__main__":
         _self_check()
     else:
         dados = buscar_melhores_modelos()
+        pasta = _pasta_docs()
+        dados["delta"] = delta_dicas(dados.get("dica"), ler_snapshot(pasta))
         texto = formatar_ranking(dados)
         print(texto)
-        exportar_pagina(dados)
+        exportar_pagina(dados, pasta)
         enviar_telegram(texto)
