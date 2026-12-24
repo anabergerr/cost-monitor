@@ -1,6 +1,6 @@
 {
-  "data": "23/12/2026",
-  "pesado": "GPT-6.2 Sol (Max)",
-  "medio": "GPT-6.2 Sol (Xhigh)",
+  "data": "24/12/2026",
+  "pesado": "Claude Opus 5.6 (Low, Default Fallback)",
+  "medio": "GPT-6.2 Sol (Max)",
   "de_boa": "Muse Ember 1.1 (Xhigh)"
 }
